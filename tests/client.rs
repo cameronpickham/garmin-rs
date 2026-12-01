@@ -371,7 +371,25 @@ async fn download_returns_raw_bytes() {
 }
 
 #[tokio::test]
-async fn rejected_cached_token_is_refreshed_once() {
+async fn concurrent_first_requests_share_one_token_exchange() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(TOKEN_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_string(TOKEN))
+        .expect(1)
+        .mount(&server)
+        .await;
+    mount_get(&server, "/userprofile-service/userprofile/settings", "{}").await;
+
+    let client = client(&server);
+    let other = client.clone();
+    let (a, b) = tokio::join!(client.user_settings(), other.user_settings());
+    a.unwrap();
+    b.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_rejections_share_one_replacement_token() {
     let server = MockServer::start().await;
     // The first token is accepted once, then rejected; the second is accepted.
     Mock::given(method("POST"))
@@ -385,6 +403,7 @@ async fn rejected_cached_token_is_refreshed_once() {
         .and(path(TOKEN_PATH))
         .respond_with(ResponseTemplate::new(200).set_body_string("token-2"))
         .with_priority(2)
+        .expect(1)
         .mount(&server)
         .await;
     Mock::given(method("GET"))
@@ -397,19 +416,23 @@ async fn rejected_cached_token_is_refreshed_once() {
     Mock::given(method("GET"))
         .and(header("authorization", "Bearer token-1"))
         .respond_with(ResponseTemplate::new(401))
+        .expect(2)
         .with_priority(2)
         .mount(&server)
         .await;
     Mock::given(method("GET"))
         .and(header("authorization", "Bearer token-2"))
         .respond_with(json("{}"))
-        .expect(1)
+        .expect(2)
         .mount(&server)
         .await;
 
     let client = client(&server);
     client.user_settings().await.unwrap();
-    client.user_settings().await.unwrap();
+    let other = client.clone();
+    let (a, b) = tokio::join!(client.user_settings(), other.user_settings());
+    a.unwrap();
+    b.unwrap();
 }
 
 #[tokio::test]
@@ -418,17 +441,20 @@ async fn rejected_fresh_token_is_not_retried() {
     Mock::given(method("POST"))
         .and(path(TOKEN_PATH))
         .respond_with(ResponseTemplate::new(200).set_body_string(TOKEN))
-        .expect(1)
+        .expect(2)
         .mount(&server)
         .await;
     Mock::given(method("GET"))
         .respond_with(ResponseTemplate::new(401))
-        .expect(1)
+        .expect(2)
         .mount(&server)
         .await;
 
-    let err = client(&server).user_settings().await.unwrap_err();
-    assert!(err.is_unauthorized());
+    let client = client(&server);
+    for _ in 0..2 {
+        let err = client.user_settings().await.unwrap_err();
+        assert!(err.is_unauthorized());
+    }
 }
 
 #[tokio::test]

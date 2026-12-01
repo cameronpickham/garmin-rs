@@ -1,7 +1,8 @@
 use std::fmt;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures_util::lock::Mutex;
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderValue};
 use reqwest::{StatusCode, Url};
 use serde::de::DeserializeOwned;
@@ -25,7 +26,8 @@ const TOKEN_REFRESH_AFTER: Duration = Duration::from_secs(23 * 60 * 60);
 /// expires (or when Garmin rejects it). You never handle access tokens yourself.
 ///
 /// `Client` is cheap to clone: clones share the same connection pool and cached
-/// access token, so create one and reuse it.
+/// access token. Concurrent requests share a token exchange when the cache is
+/// empty or needs refreshing.
 ///
 /// # Examples
 ///
@@ -48,10 +50,9 @@ struct Inner {
     http: reqwest::Client,
     base_url: String,
     api_key: String,
-    token: Mutex<Option<AccessToken>>,
+    token: Mutex<Option<Arc<AccessToken>>>,
 }
 
-#[derive(Clone)]
 struct AccessToken {
     value: String,
     refresh_at: Instant,
@@ -169,26 +170,26 @@ impl Client {
             url.query_pairs_mut().extend_pairs(query);
         }
 
-        let (mut token, mut fresh) = match self.cached_token() {
-            Some(token) => (token, false),
-            None => (self.fetch_token().await?, true),
-        };
+        let (mut token, fresh) = self.access_token().await?;
+        let mut may_retry = !fresh;
         loop {
             let response = self
                 .inner
                 .http
                 .get(url.clone())
-                .bearer_auth(&token)
+                .bearer_auth(&token.value)
                 .header(ACCEPT, accept)
                 .send()
                 .await
                 .map_err(Error::http)?;
             let status = response.status();
-            if status == StatusCode::UNAUTHORIZED && !fresh {
-                // The cached token was revoked or expired early: retry once with a new one.
-                token = self.fetch_token().await?;
-                fresh = true;
-                continue;
+            if status == StatusCode::UNAUTHORIZED {
+                self.discard_rejected_token(&token).await;
+                if may_retry {
+                    (token, _) = self.access_token().await?;
+                    may_retry = false;
+                    continue;
+                }
             }
             let body = response.bytes().await.map_err(Error::http)?;
             if !status.is_success() {
@@ -201,20 +202,27 @@ impl Client {
         }
     }
 
-    fn cached_token(&self) -> Option<String> {
-        let guard = self
-            .inner
-            .token
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        guard
-            .as_ref()
-            .filter(|token| Instant::now() < token.refresh_at)
-            .map(|token| token.value.clone())
+    /// Returns the token and whether this call obtained it from Garmin.
+    async fn access_token(&self) -> Result<(Arc<AccessToken>, bool)> {
+        let mut cached = self.inner.token.lock().await;
+        if let Some(token) = cached.as_ref().filter(|t| Instant::now() < t.refresh_at) {
+            return Ok((Arc::clone(token), false));
+        }
+        let token = Arc::new(self.fetch_token().await?);
+        *cached = Some(Arc::clone(&token));
+        Ok((token, true))
     }
 
-    /// Exchanges the API key for a new access token and caches it.
-    async fn fetch_token(&self) -> Result<String> {
+    async fn discard_rejected_token(&self, rejected: &Arc<AccessToken>) {
+        let mut cached = self.inner.token.lock().await;
+        // A late 401 must not evict an exchange completed by another request.
+        if cached.as_ref().is_some_and(|t| Arc::ptr_eq(t, rejected)) {
+            *cached = None;
+        }
+    }
+
+    /// Exchanges the API key for a new access token.
+    async fn fetch_token(&self) -> Result<AccessToken> {
         let mut api_key = HeaderValue::try_from(format!("ApiKey {}", self.inner.api_key))
             .map_err(|_| Error::Config("the API key contains invalid characters".to_owned()))?;
         api_key.set_sensitive(true);
@@ -245,15 +253,10 @@ impl Client {
             ));
         }
 
-        *self
-            .inner
-            .token
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(AccessToken {
-            value: value.clone(),
+        Ok(AccessToken {
+            value,
             refresh_at: requested_at + TOKEN_REFRESH_AFTER,
-        });
-        Ok(value)
+        })
     }
 }
 
