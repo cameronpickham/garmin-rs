@@ -93,6 +93,7 @@ GARMIN_PERSONAL_API_KEY=... cargo run --example wellness
 | `activity` | `ActivitySummary` | `GET /activity-service/activity/{id}` |
 | `activity_workouts` | `Vec<ActivityWorkout>` | `GET /activity-service/activity/{id}/workouts` |
 | `download_activity` | `Vec<u8>` (ZIP) | `GET /download-service/files/activity/{id}` |
+| `download_activity_to` | Bytes written to an async writer (with a size limit) | `GET /download-service/files/activity/{id}` |
 | `daily_summary` | `DailySummary` | `GET /usersummary-service/usersummary/daily` |
 | `daily_summaries` | `Vec<DailySummaryV2>` | `GET /usersummary-service/v2/dailysummaries` |
 | `daily_steps` | `Vec<DailySteps>` | `GET /usersummary-service/stats/steps/daily/{start}/{end}` |

@@ -147,7 +147,12 @@ impl Client {
     where
         T: DeserializeOwned,
     {
-        let body = self.get_bytes(path, query, "application/json").await?;
+        let body = self
+            .get_response(path, query, "application/json")
+            .await?
+            .bytes()
+            .await
+            .map_err(Error::http)?;
         if body.iter().all(u8::is_ascii_whitespace) {
             return Ok(None);
         }
@@ -156,13 +161,13 @@ impl Client {
             .map_err(|err| Error::decode(path, err))
     }
 
-    /// Sends an authenticated GET request and returns the raw response body.
-    pub(crate) async fn get_bytes(
+    /// Sends an authenticated GET request and checks the status before returning its body.
+    pub(crate) async fn get_response(
         &self,
         path: &str,
         query: &[(&str, String)],
         accept: &'static str,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<reqwest::Response> {
         let mut url = Url::parse(&format!("{}{path}", self.inner.base_url))
             .map_err(|err| Error::Config(format!("invalid request URL: {err}")))?;
         if !query.is_empty() {
@@ -190,14 +195,14 @@ impl Client {
                 fresh = true;
                 continue;
             }
-            let body = response.bytes().await.map_err(Error::http)?;
             if !status.is_success() {
+                let body = response.bytes().await.map_err(Error::http)?;
                 return Err(Error::Api {
                     status: status.as_u16(),
                     body: String::from_utf8_lossy(&body).into_owned(),
                 });
             }
-            return Ok(body.into());
+            return Ok(response);
         }
     }
 

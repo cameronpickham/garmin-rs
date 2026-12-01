@@ -367,7 +367,67 @@ async fn download_returns_raw_bytes() {
         .mount(&server)
         .await;
 
-    assert_eq!(client(&server).download_activity(42).await.unwrap(), zip);
+    let client = client(&server);
+    assert_eq!(client.download_activity(42).await.unwrap(), zip);
+    let mut output = Vec::new();
+    let size = zip.len() as u64;
+    assert_eq!(
+        client
+            .download_activity_to(42, &mut output, size)
+            .await
+            .unwrap(),
+        size
+    );
+    assert_eq!(output, zip);
+
+    let mut existing = b"prefix".to_vec();
+    let err = client
+        .download_activity_to(42, &mut existing, size - 1)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::DownloadTooLarge { .. }));
+    assert_eq!(existing, b"prefix");
+
+    let (mut writer, reader) = tokio::io::duplex(16);
+    drop(reader);
+    let err = client
+        .download_activity_to(42, &mut writer, size)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Write(_)));
+}
+
+#[tokio::test]
+async fn download_enforces_limit_without_content_length() {
+    let server = MockServer::start().await;
+    mount_token(&server, TOKEN).await;
+    Mock::given(method("GET"))
+        .and(path("/download-service/files/activity/42"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("transfer-encoding", "chunked")
+                .set_body_bytes(b"12345".to_vec()),
+        )
+        .mount(&server)
+        .await;
+
+    let client = client(&server);
+    let mut output = Vec::new();
+    assert_eq!(
+        client
+            .download_activity_to(42, &mut output, 5)
+            .await
+            .unwrap(),
+        5
+    );
+    assert_eq!(output, b"12345");
+    output.clear();
+    let err = client
+        .download_activity_to(42, &mut output, 4)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::DownloadTooLarge { max_bytes: 4 }));
+    assert!(output.len() <= 4);
 }
 
 #[tokio::test]

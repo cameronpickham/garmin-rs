@@ -2,6 +2,7 @@
 
 use chrono::NaiveDate;
 use serde::Deserialize;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::models::{
     ActivitySummary, ActivityWorkout, BodyBatteryDailyReport, DailyHeartRate, DailyHydration,
@@ -10,7 +11,7 @@ use crate::models::{
     MenstrualCycleSummary, SummarizedActivity, UserGoalsRange, UserSettings, WeightMeasurement,
     WeightRange, WellnessActivitySummary,
 };
-use crate::{ActivitySearch, Client, Result};
+use crate::{ActivitySearch, Client, Error, Result};
 
 /// The `{"data": [...]}` wrapper returned by the daily summaries endpoint.
 #[derive(Deserialize)]
@@ -147,7 +148,8 @@ impl Client {
     /// recorded by a device.
     ///
     /// Garmin returns the file inside a ZIP archive; the archive's bytes are
-    /// returned as-is.
+    /// returned as-is. Use [`Self::download_activity_to`] to stream a large archive
+    /// directly to a writer.
     ///
     /// # Errors
     ///
@@ -165,7 +167,57 @@ impl Client {
     /// # }
     /// ```
     pub async fn download_activity(&self, activity_id: i64) -> Result<Vec<u8>> {
-        self.get_bytes(
+        let response = self.activity_download_response(activity_id).await?;
+        Ok(response.bytes().await.map_err(Error::http)?.into())
+    }
+
+    /// Writes the original activity archive to a destination as bytes arrive
+    /// and returns the number of bytes written. The caller owns and flushes the writer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::DownloadTooLarge`] if the archive exceeds `max_bytes`,
+    /// even when the server omits its length. [`Error::Write`] reports destination
+    /// errors. A failed transfer can leave a partial archive in the destination.
+    /// To publish only complete downloads, write to a temporary file and rename
+    /// it after the download and flush succeed. See [`Error`] for HTTP failures.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn example(client: &garmin_rs::Client, file: &mut tokio::fs::File) -> garmin_rs::Result<()> {
+    /// let size = client.download_activity_to(42, file, 100 * 1024 * 1024).await?;
+    /// println!("Downloaded {size} bytes");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn download_activity_to(
+        &self,
+        activity_id: i64,
+        destination: &mut (impl AsyncWrite + Unpin + ?Sized),
+        max_bytes: u64,
+    ) -> Result<u64> {
+        let mut response = self.activity_download_response(activity_id).await?;
+        if response
+            .content_length()
+            .is_some_and(|size| size > max_bytes)
+        {
+            return Err(Error::DownloadTooLarge { max_bytes });
+        }
+        let mut written = 0;
+        while let Some(chunk) = response.chunk().await.map_err(Error::http)? {
+            let len = chunk.len() as u64;
+            if len > max_bytes - written {
+                return Err(Error::DownloadTooLarge { max_bytes });
+            }
+            destination.write_all(&chunk).await.map_err(Error::Write)?;
+            written += len;
+        }
+        Ok(written)
+    }
+
+    async fn activity_download_response(&self, activity_id: i64) -> Result<reqwest::Response> {
+        self.get_response(
             &format!("/download-service/files/activity/{activity_id}"),
             &[],
             "application/zip, application/x-zip-compressed, application/octet-stream",

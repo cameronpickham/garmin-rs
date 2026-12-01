@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Client::download_activity_to` streams an activity archive to an async writer
+  with a caller-supplied byte limit.
+
 ## [0.1.0]
 
 ### Added

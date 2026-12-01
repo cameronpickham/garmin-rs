@@ -38,6 +38,13 @@ pub enum Error {
     /// timeout error. Use [`Error::is_timeout`] and [`Error::is_connect`] to
     /// inspect it.
     Http(Box<dyn StdError + Send + Sync>),
+    /// The activity archive exceeds the download's byte limit.
+    DownloadTooLarge {
+        /// The maximum number of bytes the caller agreed to write.
+        max_bytes: u64,
+    },
+    /// The destination could not accept data from an activity download.
+    Write(std::io::Error),
     /// The response body could not be decoded.
     Decode {
         /// The API path that returned the body.
@@ -108,6 +115,10 @@ impl fmt::Display for Error {
                 Ok(())
             }
             Self::Http(err) => write!(f, "HTTP request failed: {err}"),
+            Self::DownloadTooLarge { max_bytes } => {
+                write!(f, "activity download exceeds the {max_bytes}-byte limit")
+            }
+            Self::Write(err) => write!(f, "failed to write activity download: {err}"),
             Self::Decode { path, source } => {
                 write!(f, "failed to decode response from {path}: {source}")
             }
@@ -120,8 +131,9 @@ impl StdError for Error {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self {
             Self::Http(err) => Some(err.as_ref()),
+            Self::Write(err) => Some(err),
             Self::Decode { source, .. } => Some(source),
-            Self::Api { .. } | Self::Config(_) => None,
+            Self::Api { .. } | Self::Config(_) | Self::DownloadTooLarge { .. } => None,
         }
     }
 }
